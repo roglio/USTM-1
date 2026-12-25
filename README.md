@@ -12,6 +12,8 @@
 > **Supported Runtime & Naming Note:**
 > The **Casio fx-9750GIII add-in** (`calculator/TSUNCHAT.g1a`) is the **only officially supported native MXFP4 runtime**; for other embedded or desktop platforms, users can build a custom runtime against `native/ustm-1-mxfp4.bin` using `c_engine/calcseek_engine.c` as a reference. Internal C/Python symbols (`calcseek_*` / `cs_*`) and the calculator menu title (`TSUNCHAT`) retain the project's original development codename (`CalcSeek-K3-155k`).
 
+**ESP32 Port (this fork):** A UART-only native MXFP4 W4A8 inference port for ESP32 / ESP32-S3 / ESP32-C3 lives in [`esp32-port/`](esp32-port/). It reuses the same zero-dependency C engine (`c_engine/`) and exported weights (`native/ustm-1-mxfp4.bin`), fits in ~90 KB Flash / ~100 KB SRAM, and exposes chat over serial at 115200 baud. See [`esp32-port/README_PORT.md`](esp32-port/README_PORT.md) for build/upload instructions.
+
 ---
 
 ## Highlights
@@ -19,6 +21,7 @@
 - **Tiny & Natively 4-Bit:** `155,472` total parameters (`149,504` MXFP4 `E2M1+E8M0` block-32 + `5,968` FP16) trained end-to-end with native `W4A8` QAT. Packed weights take **89.22 KiB** (`98.25 KiB` including the custom 768-token ASCII BPE table).
 - **Modern Frontier Architecture, Shrunk 10,000×:** Combines **DeepSeek-V4** (`mHC` 2-stream hyper-connections, clamped SwiGLU, QK-Norm, WSD schedule) and **Kimi K3** (`3:1` Kimi Delta Attention linear recurrence + Gated GQA hybrid, `AttnRes` depth residuals, Moonshot `Muon` + `AdamW`, native MXFP4), looped `4 unique blocks × 2 loops = 8 effective layers`.
 - **Real Calculator Deployment:** Runs live at **`~1 tok/s`** on a 29 MHz Renesas SH7305 (no hardware FPU!) inside `calculator/TSUNCHAT.g1a` (**146.11 KiB**). Uses **`0 bytes` of Casio user heap** by unlocking **160 KiB of hidden SH7305 SPU `PRAM0` (`0xFE200000`)** via `gint 2.11` (`63.53 KiB` runtime state + `4.28 KiB` static `.data/.bss` = **~67.8 KiB total RAM**).
+- **ESP32 Port:** Native MXFP4 W4A8 inference on ESP32 / ESP32-S3 / ESP32-C3 via PlatformIO (`esp32-port/`), UART chat at 115200 baud, ~90 KB Flash + ~100 KB SRAM, with Xtensa SIMD hook on S3.
 - **Bit-Exact C Parity:** Zero-dependency pure-C inference engine (`c_engine/`) matches PyTorch on **4/4 exact BPE tokenizations and 4/4 exact greedy rollouts**.
 
 ---
@@ -71,7 +74,39 @@ gcc -O2 -I c_engine -I native c_engine/test_parity.c c_engine/calcseek_engine.c 
 ./test_parity
 ```
 
-### 4. Verify Release Integrity
+### 4. Run on ESP32 (PlatformIO, UART chat)
+This fork adds an ESP32 port that reuses the same C engine and exported weights.
+
+One-time setup — copy the engine and weights into the port's `src/`:
+```bash
+cp c_engine/calcseek_engine.{c,h} esp32-port/src/
+cp native/calcseek_weights.{c,h} esp32-port/src/
+```
+
+Build & upload (examples):
+```bash
+cd esp32-port
+pio run -e esp32dev -t upload          # plain ESP32
+pio run -e esp32-s3-devkitc-1 -t upload  # ESP32-S3
+pio run -e esp32-c3-devkitc-02 -t upload # ESP32-C3
+pio device monitor -e esp32dev -b 115200
+```
+Serial session example:
+```
+> hi
+USTM-1: Oh, hello. What do you want?
+> you're cute
+USTM-1: Shut up! I'm just bored, you know.
+> info
+Chip:   ESP32-S3
+Arch:   Xtensa LX7
+...
+```
+Commands: `info`, `greedy on/off`, `temp X.X`, `topp X.X`, `help`. Anything else is treated as a chat message.
+
+Full details: [`esp32-port/README_PORT.md`](esp32-port/README_PORT.md)
+
+### 5. Verify Release Integrity
 ```bash
 python scripts/verify_v1_release.py       # stdlib only: verifies ustm-1-mxfp4.bin, C arrays & TSUNCHAT.g1a
 python scripts/verify_v1_checkpoint.py    # requires PyTorch: verifies checkpoint -> MXFP4 export bit-exactness
@@ -99,6 +134,7 @@ python scripts/verify_v1_checkpoint.py    # requires PyTorch: verifies checkpoin
 - [`native/`](native/) — Exported native MXFP4 binary (`ustm-1-mxfp4.bin`, `91.86 KiB`) & C weight arrays (`calcseek_weights.{c,h}`)
 - [`c_engine/`](c_engine/) — Standalone pure-C MXFP4 `W4A8` inference engine & PyTorch parity test suite
 - [`calculator/`](calculator/) — Complete Casio fx-9750GIII `fxsdk`/`gint` chat add-in source + prebuilt `TSUNCHAT.g1a`
+- [`esp32-port/`](esp32-port/) — **ESP32 / ESP32-S3 / ESP32-C3 port** (PlatformIO, UART chat at 115200 baud). Reuses `c_engine/` + `native/` weights. See [`esp32-port/README_PORT.md`](esp32-port/README_PORT.md).
 - [`pytorch_reference/`](pytorch_reference/) — FP32 QAT master checkpoints (`model.safetensors`, `best.pt`, pretrain `base_model.safetensors`, `base_best.pt`) & logs
 - [`tokenizer/`](tokenizer/) — Custom ASCII BPE-768 tokenizer (`tokenizer.json`)
 - [`docs/`](docs/) — Full engineering documentation:
