@@ -129,6 +129,50 @@ void ustm1_chat_turn(const char *user_text) {
 }
 
 /*---------------------------------------------------------------------------
+  Generate a reply into a caller-supplied buffer (for the web server).
+  Returns bytes written (excluding NUL).
+---------------------------------------------------------------------------*/
+int ustm1_chat_reply(const char *user_text, char *out_reply, int out_max) {
+    cs_reset(&g_state, 42u);
+
+    int ids[256 + 4];
+    int n = 0;
+    ids[n++] = CS_TOK_USER;
+    n += cs_bpe_encode(user_text, ids + n, 256);
+    if (n < 1) n = 1;
+    ids[n++] = CS_TOK_EOS;
+    if (n > 256) n = 256;
+
+    for (int i = 0; i < n; i++) {
+        cs_step(&g_state, ids[i]);
+    }
+
+    int written = 0;
+    for (int step = 0; step < USTM1_MAX_NEW; step++) {
+        int nxt;
+#if defined(USTM1_FORCE_GREEDY) || (g_greedy == 1)
+        nxt = cs_argmax(&g_state);
+#else
+        nxt = cs_sample(&g_state, NULL, 0, g_temp, g_top_p, 0.0f);
+#endif
+
+        if (nxt == CS_TOK_EOS || nxt == CS_TOK_USER || nxt == CS_TOK_PAD) {
+            break;
+        }
+
+        char tok[16];
+        int tl = cs_tok_str(nxt, tok, sizeof(tok));
+        if (tl > 0 && written + tl < out_max - 1) {
+            memcpy(out_reply + written, tok, tl);
+            written += tl;
+        }
+        cs_step(&g_state, nxt);
+    }
+    out_reply[written] = '\0';
+    return written;
+}
+
+/*---------------------------------------------------------------------------
   Print chip / model identification.
 ---------------------------------------------------------------------------*/
 void ustm1_print_info(void) {

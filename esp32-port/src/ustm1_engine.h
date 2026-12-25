@@ -56,6 +56,10 @@ void ustm1_init(void);
 /* Process a single user turn: encode prompt, run model, stream reply to UART. */
 void ustm1_chat_turn(const char *user_text);
 
+/* Generate a reply into a caller-supplied buffer (for the web server).
+   Returns the number of bytes written (not including NUL). */
+int ustm1_chat_reply(const char *user_text, char *out_reply, int out_max);
+
 /* Runtime decoding controls (settable via serial commands). */
 extern int   g_greedy;
 extern float g_temp;

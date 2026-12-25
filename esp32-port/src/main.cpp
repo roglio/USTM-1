@@ -1,127 +1,191 @@
 #include <Arduino.h>
-#include <string.h>
+#include <WiFi.h>
+#include <ESPmDNS.h>
+#include <WebServer.h>
+#include <WiFiManager.h>   /* tzapu/WiFiManager — captive portal AP setup */
+
 #include "ustm1_engine.h"
+#include "webpage.h"
 
-#define LINE_MAX 200
+/*---------------------------------------------------------------------------
+  Compile-time knobs (overridable via platformio.ini build_flags)
+---------------------------------------------------------------------------*/
+#ifndef USTM1_AP_NAME
+#define USTM1_AP_NAME "USTM-1"
+#endif
+#ifndef USTM1_MDNS_NAME
+#define USTM1_MDNS_NAME "grumpy"
+#endif
+#ifndef USTM1_HTTP_PORT
+#define USTM1_HTTP_PORT 80
+#endif
 
-static char g_line[LINE_MAX + 1];
-static int  g_len = 0;
+/*---------------------------------------------------------------------------
+  Globals
+---------------------------------------------------------------------------*/
+WebServer server(USTM1_HTTP_PORT);
+static char g_reply_buf[512];
+static bool g_wifi_ready = false;
+static IPAddress g_local_ip;
 
-static void print_prompt(void) {
-    Serial.print(F("> "));
+/*---------------------------------------------------------------------------
+  HTTP handlers
+---------------------------------------------------------------------------*/
+
+/* GET / — serve the embedded chat webpage (PROGMEM). */
+void handle_root() {
+    server.send(200, "text/html", WEBPAGE);
 }
 
-static void print_help(void) {
-    Serial.println(F("Commands:"));
-    Serial.println(F("  info        - show chip / model info"));
-    Serial.println(F("  greedy on   - force deterministic argmax decoding"));
-    Serial.println(F("  greedy off  - use temperature / top-p sampling"));
-    Serial.println(F("  temp X.X    - set sampling temperature (e.g. temp 0.8)"));
-    Serial.println(F("  topp X.X    - set top-p nucleus sampling (e.g. topp 0.9)"));
-    Serial.println(F("  help        - show this help"));
-    Serial.println(F("Anything else is sent to USTM-1 as a chat message."));
+/* GET /status — JSON: ip + mDNS name for the frontend status bar. */
+void handle_status() {
+    char json[160];
+    snprintf(json, sizeof(json),
+             "{\"ip\":\"%s\",\"mdns\":\"%s\"}",
+             g_local_ip.toString().c_str(), USTM1_MDNS_NAME);
+    server.send(200, "application/json", json);
 }
 
-static void handle_command(const char *cmd) {
-    char copy[LINE_MAX + 1];
-    strncpy(copy, cmd, LINE_MAX);
-    copy[LINE_MAX] = '\0';
-
-    /* Split into command + optional argument */
-    char *arg = strchr(copy, ' ');
-    if (arg) {
-        *arg = '\0';
-        arg += 1;
-        while (*arg == ' ') arg++;  /* skip leading spaces */
+/* POST /chat — JSON body {"message":"..."} -> {"reply":"..."} */
+void handle_chat() {
+    if (!g_wifi_ready) {
+        server.send(503, "application/json", "{\"error\":\"not ready\"}");
+        return;
     }
 
-    if (strcmp(copy, "info") == 0 || strcmp(copy, "i") == 0) {
-        ustm1_print_info();
-    } else if (strcmp(copy, "greedy") == 0 || strcmp(copy, "g") == 0) {
-        if (arg && strcmp(arg, "on") == 0) {
-            ustm1_set_greedy(1);
-            Serial.println(F("Greedy mode: ON"));
-        } else if (arg && strcmp(arg, "off") == 0) {
-            ustm1_set_greedy(0);
-            Serial.println(F("Greedy mode: OFF"));
-        } else {
-            Serial.print(F("Greedy mode: "));
-            Serial.println(g_greedy ? F("ON") : F("OFF"));
-        }
-    } else if (strcmp(copy, "temp") == 0) {
-        if (arg) {
-            float t = atof(arg);
-            ustm1_set_temp(t);
-            Serial.print(F("Temperature set to "));
-            Serial.println(g_temp);
-        } else {
-            Serial.print(F("Temperature: "));
-            Serial.println(g_temp);
-        }
-    } else if (strcmp(copy, "topp") == 0 || strcmp(copy, "top_p") == 0) {
-        if (arg) {
-            float p = atof(arg);
-            ustm1_set_top_p(p);
-            Serial.print(F("Top-p set to "));
-            Serial.println(g_top_p);
-        } else {
-            Serial.print(F("Top-p: "));
-            Serial.println(g_top_p);
-        }
-    } else if (strcmp(copy, "help") == 0 || strcmp(copy, "h") == 0 || copy[0] == '\0') {
-        print_help();
-    } else {
-        ustm1_chat_turn(cmd);
+    String body = server.arg("plain");
+    if (body.length() == 0) {
+        server.send(400, "application/json", "{\"error\":\"empty body\"}");
+        return;
     }
+
+    /* Extract "message" field crudely (no ArduinoJSON dep to keep it lean). */
+    String message;
+    int keyIdx = body.indexOf("\"message\"");
+    if (keyIdx >= 0) {
+        int colon = body.indexOf(':', keyIdx);
+        int q1 = body.indexOf('"', colon + 1);
+        int q2 = body.indexOf('"', q1 + 1);
+        if (q1 >= 0 && q2 > q1) {
+            message = body.substring(q1 + 1, q2);
+            /* Unescape \\n and \\" minimally */
+            message.replace("\\n", "\n");
+            message.replace("\\\"", "\"");
+        }
+    }
+
+    message.trim();
+    if (message.length() == 0) {
+        server.send(400, "application/json", "{\"error\":\"empty message\"}");
+        return;
+    }
+
+    /* Generate reply via the native MXFP4 engine (blocking, ~1 tok/s). */
+    int n = ustm1_chat_reply(message.c_str(), g_reply_buf, sizeof(g_reply_buf));
+    if (n <= 0) {
+        snprintf(g_reply_buf, sizeof(g_reply_buf), "...");
+    }
+
+    /* Build JSON reply, escaping quotes/backslashes/newlines. */
+    String out = "{\"reply\":\"";
+    for (int i = 0; i < n; i++) {
+        char c = g_reply_buf[i];
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            default:   out += c;      break;
+        }
+    }
+    out += "\"}";
+
+    server.send(200, "application/json", out);
 }
 
+/*---------------------------------------------------------------------------
+  Captive-portal custom content shown during Wi-Fi configuration.
+  Advertises the mDNS name users should connect to after setup.
+---------------------------------------------------------------------------*/
+const char PORTAL_HTML[] PROGMEM = R"rawliteral(
+<style>
+  body{font-family:sans-serif;background:#fff0f5;color:#4a0e2e;padding:20px;}
+  h1{color:#c2185b;}
+  .box{background:#fff;border:1px solid #f8bbd0;border-radius:12px;padding:20px;max-width:420px;margin:auto;}
+  .mdns{background:#fce4ec;border:1px solid #f48fb1;border-radius:8px;padding:12px;margin-top:16px;text-align:center;}
+  .mdns b{color:#ad1457;}
+  a{color:#e91e63;text-decoration:underline;}
+  .note{font-size:0.85rem;color:#8d4e73;margin-top:10px;}
+</style>
+<h1>USTM-1 Setup</h1>
+<div class="box">
+  <p>Connect this ESP32 to your Wi-Fi so you can chat with USTM-1 over the web.</p>
+  <div class="mdns">
+    <b>After setup, open:</b><br>
+    <a href="http://grumpy.local">http://grumpy.local</a><br>
+    <span class="note">(mDNS name: grumpy.local)</span>
+  </div>
+  <p class="note">If the link doesn't resolve, find the ESP32's IP in your router's DHCP list.</p>
+</div>
+)rawliteral";
+
+/*---------------------------------------------------------------------------
+  setup
+---------------------------------------------------------------------------*/
 void setup() {
-    Serial.begin(USTM1_UART_BAUD);
-    while (!Serial) {
-        delay(10);  /* wait for USB-Serial on native-USB boards (S3) */
-    }
+    Serial.begin(115200);
     delay(200);
 
-    Serial.println(F("\r\nUSTM-1 starting..."));
+    Serial.println(F("\r\n=== USTM-1 ESP32 Web Chat ==="));
+
+    /* --- WiFiManager captive portal --- */
+    WiFiManager wifiManager;
+    wifiManager.setConfigPortalTimeout(180); /* 3 min to configure */
+    wifiManager.setConfigPortalContent(PORTAL_HTML);
+
+    /* AP name shown while configuring: "USTM-1" */
+    bool connected = wifiManager.autoConnect(USTM1_AP_NAME);
+
+    if (!connected) {
+        Serial.println(F("WiFi config timed out / failed. Retrying autoConnect..."));
+        delay(3000);
+        ESP.restart();
+    }
+
+    g_local_ip = WiFi.localIP();
+    g_wifi_ready = true;
+
+    Serial.print(F("WiFi connected. IP: "));
+    Serial.println(g_local_ip);
+
+    /* --- mDNS: grumpy.local --- */
+    if (!MDNS.begin(USTM1_MDNS_NAME)) {
+        Serial.println(F("mDNS failed to start!"));
+    } else {
+        Serial.print(F("mDNS responder started: "));
+        Serial.print(USTM1_MDNS_NAME);
+        Serial.println(F(".local"));
+        MDNS.addService("http", "tcp", USTM1_HTTP_PORT);
+    }
+
+    /* --- HTTP routes --- */
+    server.on("/", handle_root);
+    server.on("/status", handle_status);
+    server.on("/chat", HTTP_POST, handle_chat);
+    server.begin();
+    Serial.print(F("HTTP server on port "));
+    Serial.println(USTM1_HTTP_PORT);
+
+    /* --- Init the MXFP4 engine --- */
     ustm1_init();
-    ustm1_print_info();
-    Serial.println(F("Type a message and press Enter. Commands: info, greedy, help"));
-    print_prompt();
+    Serial.println(F("USTM-1 engine ready. Chat at http://grumpy.local"));
 }
 
+/*---------------------------------------------------------------------------
+  loop — handle HTTP clients (chat generation is blocking inside handlers).
+---------------------------------------------------------------------------*/
 void loop() {
-    while (Serial.available()) {
-        int c = Serial.read();
-        if (c < 0) continue;
-
-        /* Enter / Return -> submit line */
-        if (c == '\r' || c == '\n') {
-            Serial.println();
-            if (g_len > 0) {
-                g_line[g_len] = '\0';
-                handle_command(g_line);
-                g_len = 0;
-            }
-            print_prompt();
-            continue;
-        }
-
-        /* Backspace / Delete */
-        if (c == '\b' || c == 0x7F) {
-            if (g_len > 0) {
-                g_len--;
-                Serial.write(c);
-            }
-            continue;
-        }
-
-        /* Ignore other control chars */
-        if (c < 0x20) continue;
-
-        /* Store + echo */
-        if (g_len < LINE_MAX) {
-            g_line[g_len++] = (char)c;
-            Serial.write(c);
-        }
-    }
+    server.handleClient();
+    MDNS.update();
+    delay(2);
 }
