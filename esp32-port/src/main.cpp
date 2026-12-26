@@ -3,6 +3,8 @@
 #include <ESPmDNS.h>
 #include <WebServer.h>
 #include <WiFiManager.h>   /* tzapu/WiFiManager — captive portal AP setup */
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "ustm1_engine.h"
 #include "webpage.h"
@@ -19,6 +21,9 @@
 #ifndef USTM1_HTTP_PORT
 #define USTM1_HTTP_PORT 80
 #endif
+#ifndef USTM1_SERVER_STACK
+#define USTM1_SERVER_STACK 16384   /* dedicated task stack for the web server */
+#endif
 
 /*---------------------------------------------------------------------------
   Globals
@@ -27,12 +32,13 @@ WebServer server(USTM1_HTTP_PORT);
 static char g_reply_buf[512];
 static bool g_wifi_ready = false;
 static IPAddress g_local_ip;
+static TaskHandle_t g_server_task_handle = NULL;
 
 /*---------------------------------------------------------------------------
   HTTP handlers
 ---------------------------------------------------------------------------*/
 
-/* GET / — serve the embedded chat webpage (PROGMEM). */
+/* GET / — serve the embedded chat webpage (stored in flash). */
 void handle_root() {
     server.send(200, "text/html", WEBPAGE);
 }
@@ -59,46 +65,56 @@ void handle_chat() {
         return;
     }
 
-    /* Extract "message" field crudely (no ArduinoJSON dep to keep it lean). */
-    String message;
+    /* Extract "message" field (no ArduinoJSON dep to keep it lean). */
+    char message[256] = {0};
     int keyIdx = body.indexOf("\"message\"");
     if (keyIdx >= 0) {
         int colon = body.indexOf(':', keyIdx);
         int q1 = body.indexOf('"', colon + 1);
         int q2 = body.indexOf('"', q1 + 1);
-        if (q1 >= 0 && q2 > q1) {
-            message = body.substring(q1 + 1, q2);
+        if (q1 >= 0 && q2 > q1 && (q2 - q1 - 1) < (int)sizeof(message) - 1) {
+            body.substring(q1 + 1, q2).toCharArray(message, sizeof(message));
             /* Unescape \\n and \\" minimally */
-            message.replace("\\n", "\n");
-            message.replace("\\\"", "\"");
+            String m(message);
+            m.replace("\\n", "\n");
+            m.replace("\\\"", "\"");
+            m.toCharArray(message, sizeof(message));
         }
     }
 
-    message.trim();
-    if (message.length() == 0) {
+    /* Trim leading/trailing whitespace. */
+    {
+        String m(message);
+        m.trim();
+        m.toCharArray(message, sizeof(message));
+    }
+
+    if (message[0] == '\0') {
         server.send(400, "application/json", "{\"error\":\"empty message\"}");
         return;
     }
 
     /* Generate reply via the native MXFP4 engine (blocking, ~1 tok/s). */
-    int n = ustm1_chat_reply(message.c_str(), g_reply_buf, sizeof(g_reply_buf));
+    int n = ustm1_chat_reply(message, g_reply_buf, sizeof(g_reply_buf));
     if (n <= 0) {
         snprintf(g_reply_buf, sizeof(g_reply_buf), "...");
     }
 
-    /* Build JSON reply, escaping quotes/backslashes/newlines. */
-    String out = "{\"reply\":\"";
-    for (int i = 0; i < n; i++) {
+    /* Build JSON reply, escaping quotes/backslashes/newlines into a fixed buffer. */
+    char out[1024];
+    int o = 0;
+    o += snprintf(out + o, sizeof(out) - o, "{\"reply\":\"");
+    for (int i = 0; i < n && o < (int)sizeof(out) - 4; i++) {
         char c = g_reply_buf[i];
         switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n";  break;
-            case '\r': out += "\\r";  break;
-            default:   out += c;      break;
+            case '"':  o += snprintf(out + o, sizeof(out) - o, "\\\""); break;
+            case '\\': o += snprintf(out + o, sizeof(out) - o, "\\\\"); break;
+            case '\n': o += snprintf(out + o, sizeof(out) - o, "\\n");  break;
+            case '\r': o += snprintf(out + o, sizeof(out) - o, "\\r");  break;
+            default:   out[o++] = c;                                     break;
         }
     }
-    out += "\"}";
+    snprintf(out + o, sizeof(out) - o, "\"}");
 
     server.send(200, "application/json", out);
 }
@@ -128,6 +144,20 @@ const char PORTAL_HTML[] PROGMEM = R"rawliteral(
   <p class="note">If the link doesn't resolve, find the ESP32's IP in your router's DHCP list.</p>
 </div>
 )rawliteral";
+
+/*---------------------------------------------------------------------------
+  Web server task: runs server.handleClient() + MDNS.update() on its own
+  stack so the HTTP handlers (which block during model inference) do not
+  overflow the Arduino loopTask stack.
+---------------------------------------------------------------------------*/
+static void server_task(void *param) {
+    for (;;) {
+        server.handleClient();
+        MDNS.update();
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    vTaskDelete(NULL);
+}
 
 /*---------------------------------------------------------------------------
   setup
@@ -176,16 +206,25 @@ void setup() {
     Serial.print(F("HTTP server on port "));
     Serial.println(USTM1_HTTP_PORT);
 
+    /* --- Run the server loop on a dedicated task with a large stack. --- */
+    xTaskCreatePinnedToCore(
+        server_task,
+        "webServer",
+        USTM1_SERVER_STACK,
+        NULL,
+        1,              /* priority */
+        &g_server_task_handle,
+        1               /* core 1 */
+    );
+
     /* --- Init the MXFP4 engine --- */
     ustm1_init();
     Serial.println(F("USTM-1 engine ready. Chat at http://grumpy.local"));
 }
 
 /*---------------------------------------------------------------------------
-  loop — handle HTTP clients (chat generation is blocking inside handlers).
+  Arduino loop — nothing to do; the server task handles everything.
 ---------------------------------------------------------------------------*/
 void loop() {
-    server.handleClient();
-    MDNS.update();
-    delay(2);
+    vTaskDelay(pdMS_TO_TICKS(1000));
 }
