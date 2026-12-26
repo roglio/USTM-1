@@ -87,7 +87,7 @@ const char WEBPAGE[] PROGMEM = R"rawliteral(
     border: 1px solid #f8bbd0;
   }
   .msg.bot::before { content: "USTM-1: "; font-weight: 700; color: var(--tsun-pink-dark); }
-  .msg.user::after { content: " \u26a1"; font-size: 0.75em; }
+  .msg.user::after { content: " ⚡"; font-size: 0.75em; }
   .typing {
     align-self: flex-start;
     font-size: 0.85rem;
