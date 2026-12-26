@@ -120,40 +120,13 @@ void handle_chat() {
 }
 
 /*---------------------------------------------------------------------------
-  Captive-portal custom content shown during Wi-Fi configuration.
-  Advertises the mDNS name users should connect to after setup.
----------------------------------------------------------------------------*/
-const char PORTAL_HTML[] PROGMEM = R"rawliteral(
-<style>
-  body{font-family:sans-serif;background:#fff0f5;color:#4a0e2e;padding:20px;}
-  h1{color:#c2185b;}
-  .box{background:#fff;border:1px solid #f8bbd0;border-radius:12px;padding:20px;max-width:420px;margin:auto;}
-  .mdns{background:#fce4ec;border:1px solid #f48fb1;border-radius:8px;padding:12px;margin-top:16px;text-align:center;}
-  .mdns b{color:#ad1457;}
-  a{color:#e91e63;text-decoration:underline;}
-  .note{font-size:0.85rem;color:#8d4e73;margin-top:10px;}
-</style>
-<h1>USTM-1 Setup</h1>
-<div class="box">
-  <p>Connect this ESP32 to your Wi-Fi so you can chat with USTM-1 over the web.</p>
-  <div class="mdns">
-    <b>After setup, open:</b><br>
-    <a href="http://grumpy.local">http://grumpy.local</a><br>
-    <span class="note">(mDNS name: grumpy.local)</span>
-  </div>
-  <p class="note">If the link doesn't resolve, find the ESP32's IP in your router's DHCP list.</p>
-</div>
-)rawliteral";
-
-/*---------------------------------------------------------------------------
-  Web server task: runs server.handleClient() + MDNS.update() on its own
-  stack so the HTTP handlers (which block during model inference) do not
-  overflow the Arduino loopTask stack.
+  Web server task: runs server.handleClient() on its own stack so the HTTP
+  handlers (which block during model inference) do not overflow the Arduino
+  loopTask stack.
 ---------------------------------------------------------------------------*/
 static void server_task(void *param) {
     for (;;) {
         server.handleClient();
-        MDNS.update();
         vTaskDelay(pdMS_TO_TICKS(2));
     }
     vTaskDelete(NULL);
@@ -171,7 +144,6 @@ void setup() {
     /* --- WiFiManager captive portal --- */
     WiFiManager wifiManager;
     wifiManager.setConfigPortalTimeout(180); /* 3 min to configure */
-    wifiManager.setConfigPortalContent(PORTAL_HTML);
 
     /* AP name shown while configuring: "USTM-1" */
     bool connected = wifiManager.autoConnect(USTM1_AP_NAME);
