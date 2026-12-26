@@ -235,12 +235,12 @@ const char WEBPAGE[] PROGMEM = R"rawliteral(
       const r = await fetch('/status', { cache: 'no-store' });
       if (r.ok) {
         const d = await r.json();
-        statusEl.textContent = 'Wi&ndash;Fi: ' + (d.ip || 'connected') + ' &middot; mDNS: ' + (d.mdns || 'grumpy.local');
+        statusEl.textContent = 'Wi–Fi: ' + (d.ip || 'connected') + ' · mDNS: ' + (d.mdns || 'grumpy.local');
         statusEl.style.color = '#6a1b9a';
         if (d.mdns) setMdns(d.mdns);
       }
     } catch (e) {
-      statusEl.textContent = 'Wi&ndash;Fi: not reachable';
+      statusEl.textContent = 'Wi–Fi: not reachable';
       statusEl.style.color = '#b71c1c';
     }
   }, 5000);
