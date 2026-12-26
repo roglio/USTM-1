@@ -1,12 +1,54 @@
 #include <Arduino.h>
 #include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+
 #include "ustm1_engine.h"
 
-#define LINE_MAX 200
+/*---------------------------------------------------------------------------
+  Chat task stack size: large enough for cs_step() stack locals
+  (history[9][64] + attn_scores[128] + many CS_D_MODEL arrays ≈ 6-7 KB).
+---------------------------------------------------------------------------*/
+#ifndef USTM1_CHAT_STACK
+#define USTM1_CHAT_STACK 16384
+#endif
 
+#define LINE_MAX 200
+#define QUEUE_LEN 8
+
+/*---------------------------------------------------------------------------
+  Globals
+---------------------------------------------------------------------------*/
 static char g_line[LINE_MAX + 1];
 static int  g_len = 0;
+static QueueHandle_t g_chat_queue = NULL;
+static TaskHandle_t  g_chat_task_handle = NULL;
 
+/*---------------------------------------------------------------------------
+  Forward declarations
+---------------------------------------------------------------------------*/
+static void print_prompt(void);
+static void print_help(void);
+static void handle_command(const char *cmd);
+
+/*---------------------------------------------------------------------------
+  chat_task: runs model inference on a dedicated stack so it never
+  overflows the Arduino loopTask stack.
+---------------------------------------------------------------------------*/
+static void chat_task(void *param) {
+    char msg[LINE_MAX + 1];
+    for (;;) {
+        if (xQueueReceive(g_chat_queue, msg, portMAX_DELAY) == pdTRUE) {
+            handle_command(msg);
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+/*---------------------------------------------------------------------------
+  Print helpers
+---------------------------------------------------------------------------*/
 static void print_prompt(void) {
     Serial.print(F("> "));
 }
@@ -22,6 +64,9 @@ static void print_help(void) {
     Serial.println(F("Anything else is sent to USTM-1 as a chat message."));
 }
 
+/*---------------------------------------------------------------------------
+  handle_command: runs on chat_task (large stack). Safe to call the model.
+---------------------------------------------------------------------------*/
 static void handle_command(const char *cmd) {
     char copy[LINE_MAX + 1];
     strncpy(copy, cmd, LINE_MAX);
@@ -73,8 +118,13 @@ static void handle_command(const char *cmd) {
     } else {
         ustm1_chat_turn(cmd);
     }
+
+    print_prompt();
 }
 
+/*---------------------------------------------------------------------------
+  setup
+---------------------------------------------------------------------------*/
 void setup() {
     Serial.begin(USTM1_UART_BAUD);
     while (!Serial) {
@@ -87,8 +137,23 @@ void setup() {
     ustm1_print_info();
     Serial.println(F("Type a message and press Enter. Commands: info, greedy, help"));
     print_prompt();
+
+    /* --- Create chat task with a large stack (avoids loopTask overflow) --- */
+    g_chat_queue = xQueueCreate(QUEUE_LEN, LINE_MAX + 1);
+    xTaskCreatePinnedToCore(
+        chat_task,
+        "chatTask",
+        USTM1_CHAT_STACK,
+        NULL,
+        2,              /* priority (above loopTask) */
+        &g_chat_task_handle,
+        1               /* core 1 */
+    );
 }
 
+/*---------------------------------------------------------------------------
+  loop: reads serial and enqueues complete lines for the chat task.
+---------------------------------------------------------------------------*/
 void loop() {
     while (Serial.available()) {
         int c = Serial.read();
@@ -99,7 +164,8 @@ void loop() {
             Serial.println();
             if (g_len > 0) {
                 g_line[g_len] = '\0';
-                handle_command(g_line);
+                /* Non-blocking enqueue; drop if queue full (shouldn't happen). */
+                xQueueSend(g_chat_queue, g_line, 0);
                 g_len = 0;
             }
             print_prompt();
@@ -124,4 +190,5 @@ void loop() {
             Serial.write(c);
         }
     }
+    vTaskDelay(pdMS_TO_TICKS(2));
 }
