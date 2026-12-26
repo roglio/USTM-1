@@ -26,6 +26,12 @@ extern "C" {
 #ifndef CS_TOK_USER
 #define CS_TOK_USER 3
 #endif
+#ifndef CS_TOK_A
+#define CS_TOK_A    4
+#endif
+#ifndef CS_TOK_S
+#define CS_TOK_S    5
+#endif
 
 /*---------------------------------------------------------------------------
   Static model state (allocated in BSS, no malloc after init)
@@ -113,8 +119,8 @@ void ustm1_chat_turn(const char *user_text) {
         nxt = cs_sample(&g_state, NULL, 0, g_temp, g_top_p, 0.0f);
 #endif
 
-        /* Stop on special tokens */
-        if (nxt == CS_TOK_EOS || nxt == CS_TOK_USER || nxt == CS_TOK_PAD) {
+        /* Stop on special tokens (EOS, user-turn, assistant-turn, pad) */
+        if (nxt == CS_TOK_EOS || nxt == CS_TOK_USER || nxt == CS_TOK_A || nxt == CS_TOK_S || nxt == CS_TOK_PAD) {
             break;
         }
 
