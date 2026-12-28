@@ -99,9 +99,27 @@ the KDA / GQA inner loops on ESP32-S3.
   chat, not cryptographic.
 - Sequence length must be a multiple of 32 internally (the engine pads).
 
+## Built-in Web UI (this build)
+
+The ESP32 port now serves a chat webpage directly. On first boot it starts a
+WiFiManager captive portal (AP `USTM-1`) so you can enter your Wi-Fi
+credentials. After connecting, the ESP32 advertises itself via mDNS as
+**`grumpy.local`** and serves:
+
+- `GET /` — the tsundere chat webpage
+- `POST /chat` — JSON `{"message":"..."}` → `{"reply":"..."}`
+- `GET /status` — JSON IP + mDNS name
+
+Open `http://grumpy.local` from any device on the same network. The captive
+portal itself also advertises the `grumpy.local` link during Wi-Fi setup.
+
+The mDNS name and AP name are overridable via build flags:
+  -DUSTM1_MDNS_NAME="grumpy" -DUSTM1_AP_NAME="USTM-1"
+
+---
+
 ## Roadmap (optional)
 
 - OLED / TFT display driver (SSD1306, ILI9341)
-- HTTP web UI via `ESPAsyncWebServer`
 - LittleFS conversation history
 - Bluetooth Serial
